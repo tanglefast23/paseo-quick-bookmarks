@@ -1,0 +1,9 @@
+{
+  "id": "paseo-quick-bookmarks",
+  "name": "Quick Bookmarks",
+  "description": "Highlight text in a conversation to save numbered quick-jump bookmarks right below the left dash rail.",
+  "media": ["assets/screenshot.png"],
+  "requirements": {
+    "paseo": ">=0.22.3"
+  }
+}
