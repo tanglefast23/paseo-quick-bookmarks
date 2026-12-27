@@ -1,6 +1,6 @@
 {
   "name": "paseo-quick-bookmarks",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Highlight text in a conversation to save numbered quick-jump bookmarks right below the left dash rail.",
   "license": "MIT",
   "repository": {

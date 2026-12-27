@@ -96,7 +96,7 @@ interface DomElement extends DomNode {
   readonly shadowRoot: DomShadowRoot | null;
   readonly offsetWidth: number;
   readonly offsetHeight: number;
-  readonly scrollTop: number;
+  scrollTop: number;
   readonly scrollHeight: number;
   readonly clientHeight: number;
   innerHTML: string;
@@ -109,6 +109,7 @@ interface DomElement extends DomNode {
   querySelectorAll(selector: string): ArrayLike<DomElement>;
   getBoundingClientRect(): DomRect;
   attachShadow(init: { mode: "open" }): DomShadowRoot;
+  click?(): void;
   remove(): void;
   scrollTo?(options: { top: number; behavior?: "smooth" | "auto" }): void;
   scrollIntoView?(options?: { behavior?: "smooth" | "auto"; block?: "center" | "nearest" }): void;
@@ -557,6 +558,33 @@ function escapeAttrValue(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }
 
+const LOAD_EARLIER_RE =
+  /^(?:(?:load|show|view)\s+(?:earlier|older|more|previous)(?:\s+(?:messages?|history|turns?))?|(?:earlier|older|previous)\s+(?:messages?|history|turns?))$/i;
+
+function findLoadEarlierButton(scrollEl: DomElement): DomElement | null {
+  const buttons = scrollEl.querySelectorAll('button, [role="button"]');
+  for (let i = 0; i < buttons.length; i++) {
+    const btn = buttons[i];
+    if (!isVisibleElement(btn)) continue;
+    if (btn.getAttribute("disabled") !== null || btn.getAttribute("aria-disabled") === "true") {
+      continue;
+    }
+    if (btn.closest(`[${MESSAGE_ATTR}]`)) continue;
+    const label = normalizeSnippet(btn.textContent ?? "");
+    if (!label || label.length > 48) continue;
+    if (LOAD_EARLIER_RE.test(label)) return btn;
+  }
+  return null;
+}
+
+function setScrollTopImmediate(scrollEl: DomElement, top: number): void {
+  if (scrollEl.scrollTo) {
+    scrollEl.scrollTo({ top, behavior: "auto" });
+  } else {
+    scrollEl.scrollTop = top;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Styles for our shadow UI
 
@@ -987,58 +1015,99 @@ function createQuickBookmarksController(): () => void {
     }
   };
 
-  const scrollAndHighlight = (scrollEl: DomElement, bookmark: BookmarkEntry) => {
-    cancelPendingJump();
-    const token = jumpToken;
+  const tryLocateAndJump = (scrollEl: DomElement, bookmark: BookmarkEntry, token: number): boolean => {
+    let messageEl: DomElement | null = null;
+    if (bookmark.messageId) {
+      messageEl = scrollEl.querySelector(`[${MESSAGE_ATTR}="${escapeAttrValue(bookmark.messageId)}"]`);
+    }
 
-    const attempt = (retriesLeft: number) => {
-      if (token !== jumpToken || !scrollEl.isConnected) return;
-
-      let messageEl: DomElement | null = null;
-      if (bookmark.messageId) {
-        messageEl = scrollEl.querySelector(`[${MESSAGE_ATTR}="${escapeAttrValue(bookmark.messageId)}"]`);
-      }
-
-      // If we have a messageId and it is currently mounted, search strictly inside it.
-      if (messageEl) {
-        const range = findTextRange(doc, messageEl, bookmark);
-        const targetEl = range ? elementOf(range.startContainer) ?? messageEl : messageEl;
+    // Prefer the exact text inside the saved message element when mounted.
+    if (messageEl) {
+      const range = findTextRange(doc, messageEl, bookmark);
+      if (range) {
+        const targetEl = elementOf(range.startContainer) ?? messageEl;
         targetEl.scrollIntoView?.({ behavior: "smooth", block: "center" });
         waitForScrollSettle(scrollEl, token, () => {
           highlightTarget(scrollEl, messageEl!, bookmark);
         });
+        return true;
+      }
+    }
+
+    // Always fall back to searching the loaded chat DOM by saved text/snippet,
+    // even when a messageId was saved (IDs can change or differ across reloads).
+    const fallbackRange = findTextRange(doc, scrollEl, bookmark);
+    if (fallbackRange) {
+      const targetEl = elementOf(fallbackRange.startContainer);
+      targetEl?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      waitForScrollSettle(scrollEl, token, () => {
+        highlightTarget(scrollEl, scrollEl, bookmark);
+      });
+      return true;
+    }
+
+    // If the saved messageId matched an element whose text changed, still jump to it.
+    if (messageEl) {
+      messageEl.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      waitForScrollSettle(scrollEl, token, () => {
+        highlightTarget(scrollEl, messageEl!, bookmark);
+      });
+      return true;
+    }
+
+    return false;
+  };
+
+  const scrollAndHighlight = (scrollEl: DomElement, bookmark: BookmarkEntry) => {
+    cancelPendingJump();
+    const token = jumpToken;
+
+    // Step 1: Check currently loaded DOM immediately (by messageId, then by text).
+    if (tryLocateAndJump(scrollEl, bookmark, token)) return;
+
+    const MAX_HISTORY_LOAD_STEPS = 8;
+    const loadOlderHistory = (stepsLeft: number, idleSteps: number, prevHeight: number) => {
+      if (token !== jumpToken || !scrollEl.isConnected) return;
+      if (tryLocateAndJump(scrollEl, bookmark, token)) return;
+
+      if (stepsLeft <= 0 || idleSteps >= 2) {
+        showToast("Couldn't find that bookmark in available chat history");
         return;
       }
 
-      // If no messageId was saved, search the visible scroll container directly.
-      if (!bookmark.messageId) {
-        const range = findTextRange(doc, scrollEl, bookmark);
-        if (range) {
-          const targetEl = elementOf(range.startContainer);
-          targetEl?.scrollIntoView?.({ behavior: "smooth", block: "center" });
-          waitForScrollSettle(scrollEl, token, () => {
-            highlightTarget(scrollEl, scrollEl, bookmark);
-          });
-          return;
-        }
+      const loadBtn = findLoadEarlierButton(scrollEl);
+      if (loadBtn) {
+        loadBtn.click?.();
+      } else {
+        setScrollTopImmediate(scrollEl, 0);
       }
 
-      // Message is not mounted yet (virtualized): scroll to saved ratio and retry.
-      if (retriesLeft > 0) {
-        const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
-        if (maxScroll > 0) {
-          scrollEl.scrollTo?.({ top: Math.round(bookmark.scrollRatio * maxScroll), behavior: "auto" });
-        }
-        jumpTimer = win.setTimeout(() => {
-          attempt(retriesLeft - 1);
-        }, 280);
-        return;
-      }
+      jumpTimer = win.setTimeout(() => {
+        if (token !== jumpToken || !scrollEl.isConnected) return;
+        if (tryLocateAndJump(scrollEl, bookmark, token)) return;
 
-      showToast("Couldn't find that passage in loaded history");
+        const nextHeight = scrollEl.scrollHeight;
+        const loadedMore = nextHeight > prevHeight + 20 || Boolean(loadBtn);
+        loadOlderHistory(stepsLeft - 1, loadedMore ? 0 : idleSteps + 1, nextHeight);
+      }, 400);
     };
 
-    attempt(4);
+    // Step 2: Jump to the saved scroll ratio first (handles virtualized lists).
+    const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+    if (maxScroll > 0) {
+      const targetTop = Math.round(bookmark.scrollRatio * maxScroll);
+      setScrollTopImmediate(scrollEl, targetTop);
+      jumpTimer = win.setTimeout(() => {
+        if (token !== jumpToken || !scrollEl.isConnected) return;
+        if (tryLocateAndJump(scrollEl, bookmark, token)) return;
+        // Step 3: Still not found — attempt to load earlier history above.
+        loadOlderHistory(MAX_HISTORY_LOAD_STEPS, 0, scrollEl.scrollHeight);
+      }, 280);
+      return;
+    }
+
+    // No scroll range yet; still check for a "Load earlier" button just in case.
+    loadOlderHistory(MAX_HISTORY_LOAD_STEPS, 0, scrollEl.scrollHeight);
   };
 
   const handleSaveCurrentSelection = (injectedBtn?: DomElement) => {
